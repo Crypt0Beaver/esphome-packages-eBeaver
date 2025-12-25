@@ -1,0 +1,270 @@
+substitutions:
+  device_name: "unset"
+  friendly_name: "Unset Device"
+  package_version: "v1.0.0"
+
+esphome:
+  name: ${device_name}
+  friendly_name: ${friendly_name}
+  name_add_mac_suffix: false
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+
+globals:
+  - id: user_request_made
+    type: bool
+
+  - id: tts_delay_done
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+
+text:
+  - platform: template
+    name: "Announcement Media Player Audio"
+    id: announcement_media_player_wav
+    mode: TEXT
+    entity_category: config
+    icon: "mdi:speaker"
+    optimistic: True
+    restore_value: true
+    pattern: "media_player.*"
+
+  - platform: template
+    name: "Announcement Notify TTS Service"
+    id: notify_service_tts
+    mode: TEXT
+    entity_category: config
+    icon: "mdi:speaker-message"
+    optimistic: True
+    restore_value: true
+
+  - platform: template
+    name: "Announcement Notify TTS Target"
+    id: announcement_media_player_tts
+    mode: TEXT
+    entity_category: config
+    icon: "mdi:speaker-message"
+    optimistic: True
+    restore_value: true
+
+switch:
+  - platform: template
+    name: "Announce Wav on external media player"
+    id: enable_announce_media_player_wav
+    optimistic: true
+    entity_category: config
+    icon: "mdi:speaker"
+    restore_mode: RESTORE_DEFAULT_OFF
+
+  - platform: template
+    name: "Announce TTS on external media player"
+    id: enable_announce_media_player_tts
+    optimistic: true
+    entity_category: config
+    icon: "mdi:speaker-message"
+    restore_mode: RESTORE_DEFAULT_OFF
+
+  - platform: template
+    name: "Enable response on local speaker"
+    id: enable_announce_local_speaker
+    optimistic: true
+    icon: "mdi:speaker"
+    entity_category: config
+    restore_mode: RESTORE_DEFAULT_ON
+    on_turn_off:
+      then:
+        - speaker.mute_on: echo_speaker
+    on_turn_on:
+      then:
+        - speaker.mute_off: echo_speaker
+
+  - platform: template
+    name: "Follow-up mode"
+    id: follow_up_mode
+    optimistic: True
+    entity_category: config
+    restore_mode: RESTORE_DEFAULT_ON
+    on_turn_off:
+      then:
+        - logger.log: "Follow-up mode disabled, stopping continuous listening"
+        - voice_assistant.stop
+
+  - platform: template
+    name: "Conversation mode"
+    id: conversation_mode
+    optimistic: True
+    entity_category: config
+    restore_mode: RESTORE_DEFAULT_ON
+    on_turn_off:
+      then:
+        - logger.log: "Follow-up mode disabled, stopping continuous listening"
+        - voice_assistant.stop
+
+  - platform: template
+    id: follow_up_in_progress
+    name: "Follow-up in progress"
+    optimistic: True
+    restore_mode: ALWAYS_OFF
+
+binary_sensor:
+  - platform: template
+    id: conversation_in_progress
+    name: "Conversation in progress"
+
+number:
+  - platform: template
+    name: "Continuous Listening Timeout"
+    id: continuous_timeout
+    min_value: 5
+    max_value: 60
+    step: 1
+    optimistic: true
+    restore_value: true
+    initial_value: 10
+
+voice_assistant:
+  on_tts_end:
+    - if:
+        condition:
+          switch.is_on: enable_announce_media_player_wav
+        then:
+          - homeassistant.service:
+              service: media_player.play_media
+              data:
+                entity_id: !lambda 'return id(announcement_media_player_wav).state;'
+                media_content_id: !lambda 'return x;'
+                media_content_type: music
+                announce: "true"
+
+  on_start:
+    then:
+      - binary_sensor.template.publish:
+          id: conversation_in_progress
+          state: OFF
+      - globals.set:
+          id: user_request_made
+          value: 'false'
+
+  on_end:
+    - if:
+        condition:
+          binary_sensor.is_on: conversation_in_progress
+        then:
+          - logger.log: "Starting continuous listening after session end"
+          - script.execute: stop_wake_word
+          - voice_assistant.start_continuous
+          - delay: !lambda 'return (int)id(continuous_timeout).state * 1000;'
+          - voice_assistant.stop
+        else:
+          - if:
+              condition:
+                switch.is_on: follow_up_mode
+              then:
+                - if:
+                    condition:
+                      and:
+                        - switch.is_off: follow_up_in_progress
+                        - lambda: 'return id(user_request_made);'
+                    then:
+                      - logger.log: "Starting follow-up listening after session end"
+                      - switch.turn_on: follow_up_in_progress
+                      - if:
+                          condition:
+                            switch.is_on: enable_announce_media_player_tts
+                          then:
+                            - wait_until:
+                                condition:
+                                  lambda: 'return id(tts_delay_done);'
+                                timeout: 30s
+                      - script.execute: stop_wake_word
+                      - voice_assistant.start
+                      - script.execute: listen_timeout
+                    else:
+                      - switch.turn_off: follow_up_in_progress
+                      - logger.log: "Already one follow-up. Falling back to wake-word mode"
+              else:
+                - logger.log: "Falling back to wake-word mode"
+
+  on_tts_start:
+    - logger.log:
+        level: DEBUG
+        format: "Response received: %s"
+        args: [ x.c_str() ]
+
+    - if:
+        condition:
+          switch.is_on: enable_announce_media_player_tts
+        then:
+          - homeassistant.service:
+              service: script.alexa_media_tts
+              data:
+                message: !lambda 'return x.c_str();'
+                tts_service: !lambda 'return id(notify_service_tts).state;'
+                tts_media_player: !lambda 'return id(announcement_media_player_tts).state;'
+          - script.execute:
+              id: start_tts_delay
+              x: !lambda 'return x.c_str();'
+
+    - if:
+        condition:
+          and:
+            - switch.is_on: conversation_mode
+            - lambda: |-
+                std::string s = x.c_str();
+                while (!s.empty() && isspace(s.back())) s.pop_back();
+                return (!s.empty() && s.back() == '?');
+        then:
+          - binary_sensor.template.publish:
+              id: conversation_in_progress
+              state: ON
+        else:
+          - binary_sensor.template.publish:
+              id: conversation_in_progress
+              state: OFF
+
+  on_stt_end:
+    - globals.set:
+        id: user_request_made
+        value: !lambda |-
+          std::string s = x.c_str();
+          while (!s.empty() && isspace(s.back())) s.pop_back();
+          return (!s.empty() && !(s.front() == '(' && s.back() == ')'));
+    - if:
+        condition:
+          lambda: 'return id(user_request_made);'
+        then:
+          - script.stop: listen_timeout
+
+script:
+  - id: listen_timeout
+    then:
+      - delay: !lambda 'return (int)id(continuous_timeout).state * 1000;'
+      - if:
+          condition:
+            switch.is_on: follow_up_in_progress
+          then:
+            - logger.log: "Timeout reached, stopping follow-up mode"
+            - voice_assistant.stop
+            - switch.turn_off: follow_up_in_progress
+
+  - id: start_tts_delay
+    mode: restart
+    parameters:
+      x: string
+    then:
+      - lambda: 'id(tts_delay_done) = false;'
+      - delay: !lambda |-
+          int ms_per_char = 150;
+          int seconds = (x.length() * ms_per_char) / 1000;
+          if (seconds < 2) seconds = 2;
+          return (seconds * 1000);
+      - lambda: 'id(tts_delay_done) = true;'
+
+text_sensor:
+  - platform: template
+    name: "Package Version"
+    lambda: |-
+      return {"${package_version}"};

@@ -1,0 +1,13 @@
+
+### `.gitignore`
+
+```gitignore
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Node / tooling caches
+node_modules/
+dist/
